@@ -1,12 +1,40 @@
 'use strict';
 
 /* =========================================================
-   Speicher (Release 1: nur auf diesem Gerät)
+   Speicher: immer auch auf dem Handy (damit es offline geht).
+   Mit Supabase werden Änderungen zusätzlich geteilt (sync.js).
    ========================================================= */
 const STORE_KEY = 'menuplaner-v1';
 
 function emptyState() {
-  return { version: 1, settings: { adults: 2, kids: 1 }, recipes: [], weeks: {}, shop: {}, deptOverrides: {} };
+  return { version: 2, settings: { adults: 2, kids: 1 }, recipes: [], weeks: {}, shop: {}, deptOverrides: {} };
+}
+
+// Ältere Daten an das neue Format anpassen
+function migrate(s) {
+  if (!s.version || s.version < 2) {
+    // Früher bedeutete eine fehlende Reste-Mahlzeit «bewusst leer» – jetzt wird das ausdrücklich gespeichert
+    for (const w of Object.values(s.weeks || {})) {
+      w.slots = w.slots || {};
+      for (const slot of SLOTS) if (slot.defaultLeftover && !w.slots[slot.id]) w.slots[slot.id] = { type: 'leer' };
+    }
+    s.version = 2;
+  }
+  return s;
+}
+
+// Jede Änderung läuft hier durch: lokal anwenden, speichern, teilen
+function change(...ops) {
+  ops.forEach(op => applyOp(state, op));
+  save();
+  if (Sync.active) ops.forEach(op => Sync.push(op));
+}
+
+// Neu zeichnen – aber nicht, während jemand gerade tippt
+function requestRender() {
+  const a = document.activeElement;
+  if (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) { ui.renderPending = true; return; }
+  render();
 }
 
 function sampleState() {
@@ -22,7 +50,7 @@ function sampleState() {
 function load() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (raw) return Object.assign(emptyState(), JSON.parse(raw));
+    if (raw) return migrate(Object.assign(emptyState(), { version: 1 }, JSON.parse(raw)));
   } catch (e) { /* weiter mit Beispieldaten */ }
   return null;
 }
@@ -193,15 +221,17 @@ function isoWeek(d) {
 const MONTHS = ['Jan.', 'Feb.', 'März', 'Apr.', 'Mai', 'Juni', 'Juli', 'Aug.', 'Sept.', 'Okt.', 'Nov.', 'Dez.'];
 function fmtDay(d) { return `${d.getDate()}. ${MONTHS[d.getMonth()]}`; }
 
-function defaultWeek() {
+// Die Woche, wie sie angezeigt wird: Gespeichertes + Standard-Reste (Di/Fr Mittag).
+// { type: 'leer' } heisst: bewusst nichts geplant.
+function getWeek(key) {
+  const stored = (state.weeks[key] && state.weeks[key].slots) || {};
   const slots = {};
-  for (const s of SLOTS) if (s.defaultLeftover) slots[s.id] = { type: 'reste', from: s.defaultLeftover };
+  for (const s of SLOTS) {
+    const e = stored[s.id];
+    if (e) { if (e.type !== 'leer') slots[s.id] = e; }
+    else if (s.defaultLeftover) slots[s.id] = { type: 'reste', from: s.defaultLeftover };
+  }
   return { slots };
-}
-function getWeek(key) { return state.weeks[key] || defaultWeek(); }
-function ensureWeek(key) {
-  if (!state.weeks[key]) state.weeks[key] = defaultWeek();
-  return state.weeks[key];
 }
 
 const slotById = id => SLOTS.find(s => s.id === id);
@@ -231,11 +261,8 @@ function cookPortions(week, slot) {
 /* =========================================================
    Einkaufsliste berechnen
    ========================================================= */
-function shopState(key, trip) {
-  const k = key + '|' + trip;
-  if (!state.shop[k]) state.shop[k] = { checked: {}, extra: [] };
-  return state.shop[k];
-}
+const listKey = () => weekKey(ui.weekOffset) + '|' + ui.trip;
+const currentList = () => state.shop[listKey()] || { checked: {}, extra: [] };
 
 function shoppingItems(key, trip) {
   const week = getWeek(key);
@@ -294,6 +321,17 @@ function render() {
   const main = $('#main');
   let tab = p[0] || 'woche';
   let sheet = '';
+
+  // Ohne Anmeldung nur die Anmelde-Seite zeigen
+  const locked = Sync.needsLogin();
+  document.body.classList.toggle('locked', locked);
+  if (locked) {
+    main.innerHTML = viewLogin();
+    $('#sheet').innerHTML = '';
+    $('#title').textContent = 'Menüplaner';
+    return;
+  }
+  updateSyncBadge();
 
   if (tab === 'woche') { main.innerHTML = viewWeek(); if (p[1] && slotById(p[1])) sheet = viewSlotSheet(p[1]); }
   else if (tab === 'rezepte') main.innerHTML = viewRecipes();
@@ -598,7 +636,10 @@ function saveRecipe() {
   const name = $('#f-name').value.trim();
   if (!name) { toast('Bitte einen Namen eingeben'); $('#f-name').focus(); return; }
   const ingredients = $('#f-ings').value.split('\n').map(parseLine).filter(Boolean).map(i => ({ ...i, dept: formDeptFor(i) }));
-  Object.assign(state.deptOverrides, ui.formDept);
+  const ops = [];
+  if (Object.keys(ui.formDept).length) {
+    ops.push({ kind: 'upsert', table: 'einstellungen', row: { key: 'abteilungen', value: { ...state.deptOverrides, ...ui.formDept } } });
+  }
   const data = {
     name,
     portions: Math.max(0.5, num($('#f-portions').value) || 4),
@@ -608,11 +649,10 @@ function saveRecipe() {
     steps: $('#f-steps').value.trim(),
     source: /^https?:\/\//i.test($('#f-source').value.trim()) ? $('#f-source').value.trim() : '',
   };
-  let id = ui.editId;
-  if (id) Object.assign(recipeById(id), data);
-  else { id = uid('r'); state.recipes.push({ id, ...data }); }
+  const id = ui.editId || uid('r');
+  ops.push({ kind: 'upsert', table: 'rezepte', row: { id, data } });
+  change(...ops);
   ui.draft = null;
-  save();
   toast('Gespeichert');
   location.replace('#/rezept/' + id);
 }
@@ -829,14 +869,57 @@ function viewSettings() {
       <div class="row2" style="align-items:center;margin-top:8px"><span>Kinder (½ Portion)</span>${stepper('kids', kids)}</div>
       <p class="small muted">Standard pro Mahlzeit: <b>${fmtNum(adults + kids * 0.5)} Portionen</b>. Für einzelne Mahlzeiten (z. B. mit Besuch) kannst du die Portionen im Wochenplan anpassen.</p>
     </div>
+    ${Sync.active ? `
+    <div class="card">
+      <h3 style="margin-top:0">Gemeinsam</h3>
+      <p class="small">Angemeldet als <b>${esc(Sync.user.email)}</b></p>
+      <p class="small muted">${!Sync.online ? 'Gerade offline – Änderungen werden übertragen, sobald wieder Internet da ist.'
+        : Sync.queue.length ? 'Änderungen werden übertragen …' : 'Alles ist gespeichert und mit dem anderen Handy geteilt.'}</p>
+      <div class="btn-row"><button class="btn" data-action="sync-now">Jetzt abgleichen</button></div>
+      <div class="btn-row"><button class="btn danger" data-action="logout">Abmelden</button></div>
+    </div>` : ''}
     <div class="card">
       <h3 style="margin-top:0">Sicherung</h3>
-      <p class="small muted">Die Daten sind im Moment nur auf diesem Handy gespeichert. Mach ab und zu eine Sicherung.</p>
+      <p class="small muted">${Sync.active ? 'Eine Sicherung als Datei ist trotzdem eine gute Idee.' : 'Die Daten sind im Moment nur auf diesem Handy gespeichert. Mach ab und zu eine Sicherung.'}</p>
       <div class="btn-row"><button class="btn" data-action="export">Sicherung herunterladen</button></div>
       <div class="btn-row"><button class="btn" data-action="import">Sicherung wiederherstellen</button></div>
       <input type="file" id="import-file" accept="application/json,.json" hidden>
     </div>
-    <p class="small muted" style="text-align:center">Menüplaner · Version 1 · ohne Werbung und Tracking</p>`;
+    <p class="small muted" style="text-align:center">Menüplaner · Version 3 (gemeinsam) · ohne Werbung und Tracking</p>`;
+}
+
+/* ---------- Anmelden ---------- */
+function viewLogin() {
+  return `
+    <div style="max-width:420px;margin:24px auto 0">
+      <h2>Willkommen 👋</h2>
+      <p class="muted">Bitte melde dich an. Danach bleibst du auf diesem Handy angemeldet.</p>
+      <form data-form="login">
+        <label class="field"><span>E-Mail</span><input type="email" name="email" autocomplete="username" required></label>
+        <label class="field"><span>Passwort</span><input type="password" name="password" autocomplete="current-password" required></label>
+        <button class="btn primary block" id="login-btn">Anmelden</button>
+      </form>
+      <div id="login-status" style="margin-top:12px"></div>
+    </div>`;
+}
+
+async function doLogin(form) {
+  const email = form.email.value.trim();
+  const password = form.password.value;
+  const btn = $('#login-btn'), status = $('#login-status');
+  btn.disabled = true; btn.textContent = 'Wird angemeldet …';
+  try {
+    await Sync.login(email, password);
+    toast('Angemeldet');
+    location.replace('#/woche');
+    render();
+  } catch (e) {
+    const msg = /invalid login/i.test(e.message || '') ? 'E-Mail oder Passwort stimmt nicht.'
+      : e instanceof TypeError || /fetch/i.test(e.message || '') ? 'Keine Verbindung. Bist du online?'
+      : 'Anmelden hat nicht geklappt: ' + e.message;
+    status.innerHTML = `<div class="card small" style="color:#b3261e">${esc(msg)}</div>`;
+    btn.disabled = false; btn.textContent = 'Anmelden';
+  }
 }
 
 /* =========================================================
@@ -849,11 +932,9 @@ function closeSheet() {
 }
 
 function setSlot(entry) {
-  const slotId = route()[1];
-  const week = ensureWeek(weekKey(ui.weekOffset));
-  if (entry) week.slots[slotId] = entry; else delete week.slots[slotId];
-  save();
+  change({ kind: 'upsert', table: 'plan', row: { woche: weekKey(ui.weekOffset), slot: route()[1], data: entry || { type: 'leer' } } });
 }
+const extraOp = (x, liste) => ({ kind: 'upsert', table: 'einkauf_extra', row: { id: x.id, liste, data: { text: x.text, dept: x.dept, done: !!x.done } } });
 
 const actions = {
   'week'(el) { ui.weekOffset += Number(el.dataset.delta); render(); },
@@ -864,11 +945,10 @@ const actions = {
   'clear-slot'() { setSlot(null); closeSheet(); },
   'portions'(el) {
     const slot = slotById(route()[1]);
-    const week = ensureWeek(weekKey(ui.weekOffset));
-    const e = week.slots[slot.id];
+    const e = getWeek(weekKey(ui.weekOffset)).slots[slot.id];
     if (!e) return;
-    e.portions = Math.max(0.5, portionsOf(e, slot) + Number(el.dataset.delta));
-    save(); render();
+    setSlot({ ...e, portions: Math.max(0.5, portionsOf(e, slot) + Number(el.dataset.delta)) });
+    render();
   },
   'tag-filter'(el) { ui.tagFilter = ui.tagFilter === el.dataset.tag ? '' : el.dataset.tag; render(); },
   'detail-portions'(el) {
@@ -882,38 +962,42 @@ const actions = {
   'delete-recipe'() {
     const r = recipeById(ui.editId);
     if (!r || !confirm(`«${r.name}» wirklich löschen?`)) return;
-    state.recipes = state.recipes.filter(x => x.id !== r.id);
-    save(); toast('Rezept gelöscht');
+    change({ kind: 'delete', table: 'rezepte', row: { id: r.id } });
+    toast('Rezept gelöscht');
     location.replace('#/rezepte');
   },
   'trip'(el) { ui.trip = el.dataset.trip; render(); },
   'toggle-item'(el) {
-    const st = shopState(weekKey(ui.weekOffset), ui.trip);
-    st.checked[el.dataset.id] = !st.checked[el.dataset.id];
-    if (!st.checked[el.dataset.id]) delete st.checked[el.dataset.id];
-    save(); render();
+    const liste = listKey(), item = el.dataset.id;
+    const isChecked = !!currentList().checked[item];
+    change({ kind: isChecked ? 'delete' : 'upsert', table: 'einkauf_haken', row: { liste, item } });
+    render();
   },
   'toggle-extra'(el) {
-    const x = shopState(weekKey(ui.weekOffset), ui.trip).extra.find(i => i.id === el.dataset.id);
-    if (x) { x.done = !x.done; save(); render(); }
+    const x = currentList().extra.find(i => i.id === el.dataset.id);
+    if (x) { change(extraOp({ ...x, done: !x.done }, listKey())); render(); }
   },
   'del-extra'(el) {
-    const st = shopState(weekKey(ui.weekOffset), ui.trip);
-    st.extra = st.extra.filter(i => i.id !== el.dataset.id);
-    save(); render();
+    change({ kind: 'delete', table: 'einkauf_extra', row: { id: el.dataset.id } });
+    render();
   },
   'uncheck-all'() {
-    const st = shopState(weekKey(ui.weekOffset), ui.trip);
-    st.checked = {};
-    st.extra.forEach(x => { x.done = false; });
-    save(); render();
+    const liste = listKey();
+    change(
+      { kind: 'delete', table: 'einkauf_haken', row: { liste } },
+      ...currentList().extra.filter(x => x.done).map(x => extraOp({ ...x, done: false }, liste))
+    );
+    render();
   },
   'setting'(el) {
     const k = el.dataset.key;
     const min = k === 'adults' ? 1 : 0;
-    state.settings[k] = Math.max(min, Math.min(10, state.settings[k] + Number(el.dataset.delta)));
-    save(); render();
+    const value = { ...state.settings, [k]: Math.max(min, Math.min(10, state.settings[k] + Number(el.dataset.delta))) };
+    change({ kind: 'upsert', table: 'einstellungen', row: { key: 'haushalt', value } });
+    render();
   },
+  'sync-now'() { Sync.refresh(); toast('Wird abgeglichen …'); setTimeout(render, 1500); },
+  'logout'() { Sync.logout(); },
   'export'() {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
@@ -944,6 +1028,7 @@ document.addEventListener('keydown', ev => {
 document.addEventListener('submit', ev => {
   const form = ev.target;
   ev.preventDefault();
+  if (form.dataset.form === 'login') { doLogin(form); return; }
   const input = form.querySelector('input');
   const text = input.value.trim();
   if (!text) return;
@@ -954,8 +1039,8 @@ document.addEventListener('submit', ev => {
     closeSheet();
   } else if (form.dataset.form === 'add-extra') {
     const p = parseLine(text);
-    shopState(weekKey(ui.weekOffset), ui.trip).extra.push({ id: uid('x'), text, dept: guessDept(p ? p.name : text), done: false });
-    save(); render();
+    change(extraOp({ id: uid('x'), text, dept: guessDept(p ? p.name : text), done: false }, listKey()));
+    render();
     $('form[data-form="add-extra"] input').focus();
   } else if (form.dataset.form === 'add-tag') {
     const exists = $$('.tag-pick').find(b => b.dataset.tag.toLowerCase() === text.toLowerCase());
@@ -989,14 +1074,25 @@ document.addEventListener('change', ev => {
       try {
         const data = JSON.parse(reader.result);
         if (!Array.isArray(data.recipes)) throw new Error('kein Menüplaner');
-        if (!confirm(`Sicherung mit ${data.recipes.length} Rezepten laden? Die aktuellen Daten auf diesem Handy werden ersetzt.`)) return;
-        state = Object.assign(emptyState(), data);
-        save(); toast('Sicherung geladen'); render();
+        const where = Sync.active ? 'Sie wird in die gemeinsame Sammlung übernommen (bestehende Einträge werden überschrieben).' : 'Die aktuellen Daten auf diesem Handy werden ersetzt.';
+        if (!confirm(`Sicherung mit ${data.recipes.length} Rezepten laden? ${where}`)) return;
+        state = migrate(Object.assign(emptyState(), { version: 1 }, data));
+        save();
+        if (Sync.active) Sync.uploadAll();
+        toast('Sicherung geladen'); render();
       } catch (e) { toast('Diese Datei ist keine gültige Sicherung'); }
     };
     reader.readAsText(t.files[0]);
     t.value = '';
   }
+});
+
+// Neu zeichnen, was während des Tippens vom anderen Handy hereinkam
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    const a = document.activeElement;
+    if (ui.renderPending && !(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) { ui.renderPending = false; render(); }
+  }, 300);
 });
 
 window.addEventListener('hashchange', () => {
@@ -1019,8 +1115,12 @@ if (location.search) history.replaceState(null, '', location.pathname + (sharedL
 if (sharedLink) ui.importUrl = sharedLink[0];
 
 ui.hist.push(location.hash || '#/woche');
-render();
-if (sharedLink && HELPER) importRecipe(sharedLink[0]);
+Sync.init()
+  .catch(e => console.warn('Supabase nicht erreichbar', e))
+  .finally(() => {
+    render();
+    if (sharedLink && HELPER && !Sync.needsLogin()) importRecipe(sharedLink[0]);
+  });
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

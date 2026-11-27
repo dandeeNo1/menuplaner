@@ -1,10 +1,12 @@
 /* Sorgt dafür, dass die App auch ohne Empfang (z. B. im Laden) startet.
    Bei jeder neuen Version die Nummer erhöhen. */
-const CACHE = 'menuplaner-v2';
-const FILES = ['./', 'index.html', 'style.css', 'config.js', 'data.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+const CACHE = 'menuplaner-v4';
+const FILES = ['./', 'index.html', 'style.css', 'config.js', 'data.js', 'vendor/supabase.js', 'sync.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE)
+    .then(c => c.addAll(FILES.map(f => new Request(f, { cache: 'reload' }))))
+    .then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', e => {
@@ -23,7 +25,8 @@ self.addEventListener('fetch', e => {
   e.respondWith((async () => {
     const cache = await caches.open(CACHE);
     const cached = await cache.match(req, { ignoreSearch: true });
-    const network = fetch(req).then(res => {
+    // cache: 'no-cache' = beim Server immer nachfragen, ob es eine neue Version gibt
+    const network = fetch(req, { cache: 'no-cache' }).then(res => {
       if (res.ok) cache.put(req, res.clone());
       return res;
     });
