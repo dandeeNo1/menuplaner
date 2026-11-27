@@ -298,6 +298,7 @@ function render() {
   if (tab === 'woche') { main.innerHTML = viewWeek(); if (p[1] && slotById(p[1])) sheet = viewSlotSheet(p[1]); }
   else if (tab === 'rezepte') main.innerHTML = viewRecipes();
   else if (tab === 'rezept' && p[1] === 'neu') main.innerHTML = viewEdit(null);
+  else if (tab === 'rezept' && p[1] === 'import') main.innerHTML = viewImport();
   else if (tab === 'rezept' && p[2] === 'bearbeiten') main.innerHTML = viewEdit(p[1]);
   else if (tab === 'rezept') main.innerHTML = viewDetail(p[1]);
   else if (tab === 'einkauf') main.innerHTML = viewShop();
@@ -468,9 +469,11 @@ function allTags() {
 }
 
 function viewRecipes() {
+  ui.draft = null;
   const recipes = state.recipes.slice().sort((a, b) => a.name.localeCompare(b.name, 'de'));
   const chips = ['⚡ schnell', ...allTags()];
   return `
+    <a class="btn block" href="#/rezept/import" style="margin-bottom:10px">🔗 Rezept per Link holen</a>
     <input type="search" class="search" id="recipe-search" placeholder="Suchen (Name, Zutat) …" value="${esc(ui.search)}" autocomplete="off">
     <div class="chips">${chips.map(t => `<button class="chip ${ui.tagFilter === t ? 'on' : ''}" data-action="tag-filter" data-tag="${esc(t)}">${esc(t)}</button>`).join('')}</div>
     <div id="recipe-list">
@@ -536,15 +539,20 @@ function viewEdit(id) {
   if (id && !r) return `<a class="back" href="#/rezepte">‹ Rezepte</a><p class="empty">Rezept nicht gefunden.</p>`;
   ui.formDept = {};
   ui.editId = id;
+  const d = r || ui.draft;   // ui.draft = Rezept, das per Link geholt wurde
   const tags = new Set([...TAG_SUGGESTIONS, ...allTags()]);
-  const on = new Set(r ? r.tags : []);
+  const on = new Set(d ? d.tags : []);
+  const ingText = r
+    ? r.ingredients.map(i => i.raw || [i.qty, i.unit, i.name].filter(x => x != null && x !== '').join(' ')).join('\n')
+    : d ? d.ingredientsText : '';
   return `
     <a class="back" href="${r ? '#/rezept/' + esc(r.id) : '#/rezepte'}">‹ Abbrechen</a>
-    <h2>${r ? 'Rezept bearbeiten' : 'Neues Rezept'}</h2>
-    <label class="field"><span>Name</span><input type="text" id="f-name" value="${esc(r ? r.name : '')}" placeholder="z. B. Gemüsewähe"></label>
+    <h2>${r ? 'Rezept bearbeiten' : d ? 'Geholtes Rezept prüfen' : 'Neues Rezept'}</h2>
+    ${!r && d ? '<p class="small muted">Bitte kurz kontrollieren, Tags antippen und dann speichern.</p>' : ''}
+    <label class="field"><span>Name</span><input type="text" id="f-name" value="${esc(d ? d.name : '')}" placeholder="z. B. Gemüsewähe"></label>
     <div class="row2">
-      <label class="field"><span>Portionen (Rezept ist für …)</span><input type="number" id="f-portions" inputmode="decimal" min="1" step="0.5" value="${r ? r.portions : 4}"></label>
-      <label class="field"><span>Zeit in Minuten</span><input type="number" id="f-time" inputmode="numeric" min="0" step="5" value="${r && r.time ? r.time : ''}" placeholder="30"></label>
+      <label class="field"><span>Portionen (Rezept ist für …)</span><input type="number" id="f-portions" inputmode="decimal" min="1" step="0.5" value="${d ? d.portions : 4}"></label>
+      <label class="field"><span>Zeit in Minuten</span><input type="number" id="f-time" inputmode="numeric" min="0" step="5" value="${d && d.time ? d.time : ''}" placeholder="30"></label>
     </div>
     <div class="field"><span class="muted small">Tags (antippen)</span>
       <div class="chips" style="flex-wrap:wrap" id="tag-box">
@@ -553,14 +561,14 @@ function viewEdit(id) {
       <form class="inline-form" data-form="add-tag"><input type="text" name="tag" placeholder="Eigener Tag" autocomplete="off"><button class="btn">+</button></form>
     </div>
     <label class="field" style="margin-top:14px"><span>Zutaten – eine pro Zeile, z. B. «250 g Hörnli»</span>
-      <textarea id="f-ings" rows="10" placeholder="250 g Hörnli&#10;2 dl Milch&#10;1 Zwiebel&#10;Salz">${esc(r ? r.ingredients.map(i => i.raw || [i.qty, i.unit, i.name].filter(x => x != null && x !== '').join(' ')).join('\n') : '')}</textarea>
+      <textarea id="f-ings" rows="10" placeholder="250 g Hörnli&#10;2 dl Milch&#10;1 Zwiebel&#10;Salz">${esc(ingText)}</textarea>
     </label>
     <div class="small muted">So wird es erkannt (Abteilung bei Bedarf ändern):</div>
     <div class="preview" id="ing-preview"></div>
     <label class="field" style="margin-top:14px"><span>Zubereitung – ein Schritt pro Zeile</span>
-      <textarea id="f-steps" rows="8">${esc(r ? r.steps : '')}</textarea>
+      <textarea id="f-steps" rows="8">${esc(d ? d.steps : '')}</textarea>
     </label>
-    <label class="field"><span>Link zum Original (optional)</span><input type="url" id="f-source" value="${esc(r ? r.source : '')}" placeholder="https://www.swissmilk.ch/…"></label>
+    <label class="field"><span>Link zum Original (optional)</span><input type="url" id="f-source" value="${esc(d ? d.source : '')}" placeholder="https://www.swissmilk.ch/…"></label>
     <div class="btn-row"><button class="btn primary" data-action="save-recipe">Speichern</button></div>
     ${r ? '<div class="btn-row"><button class="btn danger" data-action="delete-recipe">Rezept löschen</button></div>' : ''}`;
 }
@@ -603,9 +611,155 @@ function saveRecipe() {
   let id = ui.editId;
   if (id) Object.assign(recipeById(id), data);
   else { id = uid('r'); state.recipes.push({ id, ...data }); }
+  ui.draft = null;
   save();
   toast('Gespeichert');
   location.replace('#/rezept/' + id);
+}
+
+/* ---------- Rezept per Link holen ---------- */
+const HELPER = CONFIG.helperUrl ||
+  (CONFIG.supabaseUrl ? CONFIG.supabaseUrl.replace(/\/+$/, '') + '/functions/v1/rezept-holen' : '');
+
+function viewImport() {
+  const ready = !!HELPER;
+  return `
+    <a class="back" href="#/rezepte">‹ Rezepte</a>
+    <h2>Rezept per Link holen</h2>
+    <p class="small muted">Link von swissmilk.ch, Betty Bossi, Fooby, Migusto, Chefkoch … einfügen. Vor dem Speichern kannst du alles prüfen.</p>
+    ${ready ? '' : '<div class="card small"><b>Noch nicht eingerichtet.</b> Der Helfer bei Supabase fehlt noch. Sobald die Adresse eingetragen ist, funktioniert diese Seite.</div>'}
+    <form data-form="import">
+      <label class="field"><span>Link zum Rezept</span>
+        <input type="url" name="url" id="import-url" inputmode="url" placeholder="https://www.swissmilk.ch/…" value="${esc(ui.importUrl || '')}" autocomplete="off" ${ready ? '' : 'disabled'}>
+      </label>
+      <button class="btn primary block" id="import-btn" ${ready ? '' : 'disabled'}>Rezept holen</button>
+    </form>
+    <div id="import-status" style="margin-top:12px"></div>
+    <div class="card small muted" style="margin-top:16px">
+      <b>Noch schneller:</b> Rezept in Chrome öffnen → <b>Teilen</b> → <b>Menüplaner</b> wählen.
+    </div>`;
+}
+
+function decodeEntities(s) {
+  const t = document.createElement('textarea');
+  t.innerHTML = s;
+  return t.value;
+}
+function cleanText(s) {
+  return decodeEntities(String(s ?? '')).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+// "PT1H30M" -> 90, 55 -> 55
+function parseDuration(v) {
+  if (v == null || v === '') return 0;
+  if (typeof v === 'number') return Math.round(v);
+  const m = String(v).match(/P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?/i);
+  if (m && (m[1] || m[2] || m[3])) return (+m[1] || 0) * 1440 + (+m[2] || 0) * 60 + (+m[3] || 0);
+  return parseInt(v, 10) || 0;
+}
+function parseYield(v) {
+  for (const x of [].concat(v ?? [])) {
+    const m = String(x).match(/\d+(?:[.,]\d+)?/);
+    if (m) return num(m[0]);
+  }
+  return 0;
+}
+function flattenSteps(x) {
+  if (!x) return [];
+  if (typeof x === 'string') return x.replace(/<br\s*\/?>|<\/p>|<\/li>/gi, '\n').split(/\n+/);
+  if (Array.isArray(x)) return x.flatMap(flattenSteps);
+  if (x.itemListElement) return flattenSteps(x.itemListElement);
+  if (x.text) return [x.text];
+  if (x.name) return [x.name];
+  return [];
+}
+
+// Liest Titel, Portionen, Zeit, Zutaten und Zubereitung aus einer Rezeptseite
+function parseRecipeHtml(html, url) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const out = { name: '', portions: 0, time: 0, tags: [], ingredients: [], steps: '', source: url };
+
+  // 1. Strukturierte Rezeptdaten (Standard auf den meisten Rezeptseiten)
+  const nodes = [];
+  const walk = o => {
+    if (!o || typeof o !== 'object') return;
+    if (Array.isArray(o)) { o.forEach(walk); return; }
+    nodes.push(o);
+    if (o['@graph']) walk(o['@graph']);
+  };
+  $$('script[type="application/ld+json"]', doc).forEach(s => { try { walk(JSON.parse(s.textContent)); } catch (e) { /* ignorieren */ } });
+  const isType = (o, t) => [].concat(o['@type'] || []).includes(t);
+  const src = nodes.find(o => isType(o, 'Recipe')) || nodes.find(o => isType(o, 'HowTo'));
+  if (src) {
+    out.name = cleanText(src.name);
+    out.time = parseDuration(src.totalTime) || parseDuration(src.prepTime) + parseDuration(src.cookTime);
+    out.portions = parseYield(src.recipeYield || src.yield);
+    out.ingredients = [].concat(src.recipeIngredient || src.ingredients || []).map(cleanText).filter(Boolean);
+    out.steps = flattenSteps(src.recipeInstructions || src.step).map(cleanText).filter(Boolean).join('\n');
+  }
+
+  // 2. swissmilk.ch: Zutaten stehen in einer Tabelle
+  if (!out.ingredients.length) {
+    $$('table.IngredientsCalculator--groups tr', doc).forEach(tr => {
+      const a = tr.querySelector('.Ingredient--amount'), t = tr.querySelector('.Ingredient--text');
+      if (a && t) out.ingredients.push(cleanText(a.textContent + ' ' + t.textContent));
+    });
+    const p = doc.querySelector('.IngredientsCalculator--inlineedit');
+    if (p && num(p.textContent)) out.portions = num(p.textContent);
+  }
+
+  // 3. Ältere Seiten mit Markierungen im Text
+  if (!out.ingredients.length) {
+    $$('[itemprop="recipeIngredient"], [itemprop="ingredients"]', doc).forEach(e => out.ingredients.push(cleanText(e.textContent)));
+  }
+  if (!out.steps) {
+    out.steps = $$('[itemprop="recipeInstructions"]', doc).map(e => cleanText(e.textContent)).filter(Boolean).join('\n');
+  }
+  if (!out.name) {
+    const og = doc.querySelector('meta[property="og:title"]');
+    out.name = cleanText(og ? og.content : (doc.querySelector('h1') || {}).textContent || doc.title)
+      .replace(/\s+[|–—-]\s+[^|–—-]*$/, '');
+  }
+
+  out.portions = out.portions || 4;
+  out.ingredientsText = out.ingredients.join('\n');
+  return out;
+}
+
+async function importRecipe(input) {
+  const m = String(input).match(/https?:\/\/[^\s"'<>]+/);
+  const status = $('#import-status');
+  if (!m) { toast('Das ist kein gültiger Link'); return; }
+  const url = m[0];
+  ui.importUrl = url;
+
+  const existing = state.recipes.find(r => r.source && r.source.split('?')[0] === url.split('?')[0]);
+  if (existing && status) {
+    status.innerHTML = `<div class="card small">Dieses Rezept hast du schon: <a href="#/rezept/${esc(existing.id)}">${esc(existing.name)}</a>. Es wird trotzdem nochmals geholt.</div>`;
+  }
+  const btn = $('#import-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Wird geholt …'; }
+
+  try {
+    const res = await fetch(HELPER + '?url=' + encodeURIComponent(url));
+    const text = await res.text();
+    if (!res.ok) {
+      let msg = '';
+      try { msg = JSON.parse(text).error; } catch (e) { /* kein JSON */ }
+      throw new Error(msg || 'Die Seite konnte nicht geholt werden.');
+    }
+    const draft = parseRecipeHtml(text, url);
+    if (!draft.ingredients.length && !draft.steps) throw new Error('Auf dieser Seite wurde kein Rezept gefunden.');
+    ui.draft = draft;
+    ui.importUrl = '';
+    location.hash = '#/rezept/neu';
+    toast(draft.ingredients.length ? 'Rezept geholt – bitte prüfen' : 'Keine Zutaten gefunden – bitte ergänzen');
+  } catch (e) {
+    const msg = e instanceof TypeError ? 'Keine Verbindung. Bist du online?' : e.message;
+    if ($('#import-status')) $('#import-status').innerHTML = `<div class="card small" style="color:#b3261e">${esc(msg)}</div>`;
+    else toast(msg);
+    const b = $('#import-btn');
+    if (b) { b.disabled = false; b.textContent = 'Rezept holen'; }
+  }
 }
 
 /* ---------- Einkaufsliste ---------- */
@@ -793,7 +947,9 @@ document.addEventListener('submit', ev => {
   const input = form.querySelector('input');
   const text = input.value.trim();
   if (!text) return;
-  if (form.dataset.form === 'slot-text') {
+  if (form.dataset.form === 'import') {
+    importRecipe(text);
+  } else if (form.dataset.form === 'slot-text') {
     setSlot({ type: 'text', text });
     closeSheet();
   } else if (form.dataset.form === 'add-extra') {
@@ -855,8 +1011,16 @@ window.addEventListener('hashchange', () => {
    Start
    ========================================================= */
 if (!localStorage.getItem(STORE_KEY)) save();
+
+// Wurde ein Link über «Teilen» an die App geschickt?
+const shareParams = new URLSearchParams(location.search);
+const sharedLink = ['url', 'text', 'title'].map(k => shareParams.get(k) || '').join(' ').match(/https?:\/\/[^\s"'<>]+/);
+if (location.search) history.replaceState(null, '', location.pathname + (sharedLink ? '#/rezept/import' : location.hash));
+if (sharedLink) ui.importUrl = sharedLink[0];
+
 ui.hist.push(location.hash || '#/woche');
 render();
+if (sharedLink && HELPER) importRecipe(sharedLink[0]);
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

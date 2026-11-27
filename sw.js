@@ -1,7 +1,7 @@
 /* Sorgt dafür, dass die App auch ohne Empfang (z. B. im Laden) startet.
    Bei jeder neuen Version die Nummer erhöhen. */
-const CACHE = 'menuplaner-v1';
-const FILES = ['./', 'index.html', 'style.css', 'data.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+const CACHE = 'menuplaner-v2';
+const FILES = ['./', 'index.html', 'style.css', 'config.js', 'data.js', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
